@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.db import execute, fetch_all, fetch_one, iso_utc, utc_now
 from app.security import resolve_workspace_client_id
+from app.services.csv_safe import safe_row
 
 router = APIRouter(tags=["Analytics & Reporting"])
 
@@ -175,19 +176,6 @@ def _build_analytics_payload(client_id: str, project_id: Optional[str] = None) -
             }
         )
 
-    sources = fetch_all(
-        f"""
-        SELECT COALESCE(NULLIF(s.utm_source, ''), 'direct') AS source,
-               COUNT(*) AS sessions,
-               SUM(s.clicked_join) AS clicks,
-               (SELECT COUNT(*) FROM telegram_members m WHERE m.matched_session_id = s.id AND m.joined_at IS NOT NULL) AS dummy
-        FROM sessions s
-        WHERE s.client_id = ? {p_clause.replace('project_id', 's.project_id')}
-        GROUP BY source
-        ORDER BY sessions DESC
-        """,
-        params,
-    )
     # Better source joins via join
     source_joins = fetch_all(
         f"""
@@ -343,32 +331,31 @@ def export_csv_report(
         data = _build_analytics_payload(client_id, project_id)
         writer.writerow(["UTM Source", "Sessions", "Clicks", "Verified Joins"])
         for row in data["sources"]:
-            writer.writerow([row["source"], row["sessions"], row["clicks"], row["joins"]])
+            writer.writerow(safe_row([row["source"], row["sessions"], row["clicks"], row["joins"]]))
     elif report_type == "campaign":
         data = _build_analytics_payload(client_id, project_id)
         writer.writerow(["Campaign", "Source", "Sessions", "Clicks", "Verified Joins", "Conversion Rate (%)"])
         for row in data["campaigns"]:
-            writer.writerow([row["campaign"], row["source"], row["sessions"], row["clicks"], row["joins"], row["conversion_rate"]])
+            writer.writerow(safe_row([row["campaign"], row["source"], row["sessions"], row["clicks"], row["joins"], row["conversion_rate"]]))
     elif report_type == "project":
         rows = fetch_all(
             """
             SELECT p.name AS project_name,
-                   COUNT(DISTINCT s.id) AS sessions,
-                   SUM(COALESCE(s.clicked_join, 0)) AS clicks,
-                   COUNT(DISTINCT CASE WHEN m.current_status = 'joined' AND m.is_simulated = 0 THEN m.id END) AS active_members,
-                   COUNT(DISTINCT CASE WHEN m.joined_at IS NOT NULL AND m.is_simulated = 0 THEN m.id END) AS total_joins
+                   (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id) AS sessions,
+                   (SELECT COALESCE(SUM(s.clicked_join), 0) FROM sessions s WHERE s.project_id = p.id) AS clicks,
+                   (SELECT COUNT(*) FROM telegram_members m WHERE m.project_id = p.id
+                       AND m.current_status = 'joined' AND m.is_simulated = 0) AS active_members,
+                   (SELECT COUNT(*) FROM telegram_members m WHERE m.project_id = p.id
+                       AND m.joined_at IS NOT NULL AND m.is_simulated = 0) AS total_joins
             FROM projects p
-            LEFT JOIN sessions s ON s.project_id = p.id
-            LEFT JOIN telegram_members m ON m.project_id = p.id
-            WHERE p.client_id = ?
-            GROUP BY p.id
+            WHERE p.client_id = ? AND (? IS NULL OR p.id = ?)
             ORDER BY sessions DESC
             """,
-            (client_id,),
+            (client_id, project_id, project_id),
         )
         writer.writerow(["Project", "Sessions", "Clicks", "Total Verified Joins", "Currently Joined"])
         for r in rows:
-            writer.writerow([r["project_name"], r["sessions"], r["clicks"], r["total_joins"], r["active_members"]])
+            writer.writerow(safe_row([r["project_name"], r["sessions"], r["clicks"], r["total_joins"], r["active_members"]]))
 
     buf.seek(0)
     filename = f"telepulse_{report_type}_report.csv"

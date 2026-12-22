@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -7,12 +8,35 @@ from typing import Optional
 
 import httpx
 
-from app.db import execute, fetch_all, fetch_one, iso_utc, utc_now
-from app.security import BASE_DIR, decrypt_secret
+from app import config
+from app.db import execute, fetch_all, fetch_one, iso_utc, sync_expired_clients, utc_now
+from app.security import decrypt_secret
 from app.services.meta_capi import send_capi_event
 
-UPLOADS_DIR = BASE_DIR / "uploads"
+UPLOADS_DIR = config.UPLOADS_DIR
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+# Telegram lets a bot message a join requester (via user_chat_id) for 5 minutes.
+WELCOME_WINDOW_SECONDS = 290
+
+_background_tasks: set = set()
+
+
+class InviteLinkError(Exception):
+    """A real invite link could not be created for this channel."""
+
+
+def _spawn(coro) -> None:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+def _log_event(bot: dict, member_id: str, event_type: str, details: Optional[dict] = None) -> None:
+    execute(
+        "INSERT INTO member_events (id, client_id, project_id, member_id, event_type, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (str(uuid.uuid4()), bot["client_id"], bot["project_id"], member_id, event_type, json.dumps(details or {}), iso_utc()),
+    )
 
 
 def _is_demo_token(token: str) -> bool:
@@ -28,7 +52,7 @@ async def call_telegram_api(token: str, method: str, payload: Optional[dict] = N
             resp = await client.post(url, json=payload or {})
             return resp.json()
     except Exception as exc:
-        return {"ok": False, "description": str(exc)}
+        return {"ok": False, "description": str(exc).replace(token, "***")}
 
 
 async def check_bot_health(bot_row: dict) -> dict:
@@ -128,7 +152,7 @@ async def sync_channel_logo(bot_row: dict) -> dict:
         f'<stop offset="0%" stop-color="#6366f1"/><stop offset="100%" stop-color="#06b6d4"/>'
         f'</linearGradient></defs>'
         f'<rect width="160" height="160" rx="80" fill="url(#g)"/>'
-        f'<text x="80" y="94" text-anchor="middle" font-family="Inter,Arial,sans-serif" font-size="54" font-weight="700" fill="#ffffff">{initials}</text>'
+        f'<text x="80" y="94" text-anchor="middle" font-family="Inter,Arial,sans-serif" font-size="54" font-weight="700" fill="#ffffff">{html.escape(initials)}</text>'
         f'</svg>'
     )
     out_name = f"channel_{bot_row['project_id']}.svg"
@@ -142,8 +166,15 @@ async def sync_channel_logo(bot_row: dict) -> dict:
 
 
 async def create_session_invite_link(project_id: str, session_id: str) -> str:
+    link_name = f"s_{session_id[-18:]}"[:32]
+    existing = fetch_one(
+        "SELECT invite_url FROM invite_links WHERE project_id = ? AND session_id = ? LIMIT 1",
+        (project_id, session_id),
+    )
+    if existing:
+        return existing["invite_url"]
+
     bot = fetch_one("SELECT * FROM telegram_bots WHERE project_id = ?", (project_id,))
-    link_name = f"s_{session_id[-18:]}"
     token = decrypt_secret(bot["encrypted_token"]) if bot else ""
     channel_id = (bot.get("channel_id") or "") if bot else ""
 
@@ -152,94 +183,67 @@ async def create_session_invite_link(project_id: str, session_id: str) -> str:
         res = await call_telegram_api(
             token,
             "createChatInviteLink",
-            {
-                "chat_id": channel_id,
-                "name": link_name[:32],
-                "creates_join_request": True,
-            },
+            {"chat_id": channel_id, "name": link_name, "creates_join_request": True},
         )
-        if res.get("ok"):
-            invite_url = res["result"]["invite_link"]
-
-    if not invite_url:
+        if not res.get("ok"):
+            reason = f"Invite link failed: {res.get('description', 'unknown error')}"
+            execute("UPDATE telegram_bots SET health_status = 'error', health_message = ? WHERE id = ?", (reason, bot["id"]))
+            raise InviteLinkError(reason)
+        invite_url = res["result"]["invite_link"]
+    elif config.SEED_DEMO_DATA or (token and _is_demo_token(token)):
         bot_uname = (bot.get("bot_username") if bot else "") or "TelePulseDemoBot"
         invite_url = f"https://t.me/{bot_uname}?start={link_name}"
+    else:
+        raise InviteLinkError("Telegram channel is not connected yet")
 
     if bot:
         execute(
             """
-            INSERT INTO invite_links (id, client_id, project_id, session_id, link_name, invite_url, created_at)
+            INSERT OR IGNORE INTO invite_links (id, client_id, project_id, session_id, link_name, invite_url, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (str(uuid.uuid4()), bot["client_id"], project_id, session_id, link_name[:32], invite_url, iso_utc()),
+            (str(uuid.uuid4()), bot["client_id"], project_id, session_id, link_name, invite_url, iso_utc()),
         )
     return invite_url
 
 
-async def _execute_approval_job(approval_id: str, delay_sec: int) -> None:
-    if delay_sec > 0:
-        await asyncio.sleep(delay_sec)
-
-    job = fetch_one("SELECT * FROM pending_approvals WHERE id = ?", (approval_id,))
-    if not job or job["status"] != "scheduled":
+async def send_welcome_dm(bot: dict, member: dict) -> None:
+    """Send the welcome message once, while Telegram still allows the bot to reach the user."""
+    if not (bot["welcome_dm_enabled"] and bot["welcome_dm_text"]):
         return
-
-    bot = fetch_one("SELECT * FROM telegram_bots WHERE id = ?", (job["bot_id"],))
-    member = fetch_one("SELECT * FROM telegram_members WHERE id = ?", (job["member_id"],))
-    if not bot or not member:
-        execute("UPDATE pending_approvals SET status = 'cancelled' WHERE id = ?", (approval_id,))
+    already = fetch_one(
+        "SELECT id FROM member_events WHERE member_id = ? AND event_type = 'welcome_dm_sent' AND created_at >= ?",
+        (member["id"], member.get("requested_at") or ""),
+    )
+    if already:
         return
-
-    # Check if client plan is still active
-    client = fetch_one("SELECT status FROM clients WHERE id = ?", (bot["client_id"],))
-    if client and client["status"] != "active":
-        execute("UPDATE pending_approvals SET status = 'paused_expired' WHERE id = ?", (approval_id,))
-        return
-
+    first_name = (member["full_name"] or "there").split()[0]
+    text = bot["welcome_dm_text"].replace("{first_name}", first_name).replace("{username}", member["username"] or "")
     token = decrypt_secret(bot["encrypted_token"])
-    if not _is_demo_token(token) and bot["channel_id"]:
-        await call_telegram_api(
-            token,
-            "approveChatJoinRequest",
-            {"chat_id": bot["channel_id"], "user_id": job["telegram_user_id"]},
+    if not _is_demo_token(token):
+        res = await call_telegram_api(
+            token, "sendMessage", {"chat_id": member.get("user_chat_id") or member["telegram_user_id"], "text": text}
         )
+        if not res.get("ok"):
+            _log_event(bot, member["id"], "welcome_dm_failed", {"error": res.get("description", "")})
+            return
+    _log_event(bot, member["id"], "welcome_dm_sent", {"preview": text[:120]})
 
+
+def mark_joined(member_id: str) -> bool:
+    """Move a pending member to joined. Returns False if someone else already handled it."""
     now_s = iso_utc()
-    execute(
-        "UPDATE telegram_members SET current_status = 'joined', joined_at = ?, updated_at = ? WHERE id = ?",
-        (now_s, now_s, member["id"]),
-    )
-    execute(
-        """
-        INSERT INTO member_events (id, client_id, project_id, member_id, event_type, details_json, created_at)
-        VALUES (?, ?, ?, ?, 'joined', ?, ?)
-        """,
-        (
-            str(uuid.uuid4()),
-            bot["client_id"],
-            bot["project_id"],
-            member["id"],
-            json.dumps({"approval_delay_sec": delay_sec, "auto_approved": True}),
-            now_s,
-        ),
-    )
-    execute("UPDATE pending_approvals SET status = 'completed' WHERE id = ?", (approval_id,))
-
-    # Automated welcome DM
-    if bot["welcome_dm_enabled"] and bot["welcome_dm_text"]:
-        first_name = (member["full_name"] or "there").split()[0]
-        dm_text = bot["welcome_dm_text"].replace("{first_name}", first_name).replace("{username}", member["username"] or "")
-        if not _is_demo_token(token):
-            await call_telegram_api(token, "sendMessage", {"chat_id": job["telegram_user_id"], "text": dm_text})
+    return bool(
         execute(
-            """
-            INSERT INTO member_events (id, client_id, project_id, member_id, event_type, details_json, created_at)
-            VALUES (?, ?, ?, ?, 'welcome_dm_sent', ?, ?)
-            """,
-            (str(uuid.uuid4()), bot["client_id"], bot["project_id"], member["id"], json.dumps({"preview": dm_text[:120]}), now_s),
+            "UPDATE telegram_members SET current_status = 'joined', joined_at = ?, left_at = NULL, updated_at = ? WHERE id = ? AND current_status = 'pending'",
+            (now_s, now_s, member_id),
         )
+    )
 
-    # Real-time join alert with UTM details
+
+async def run_post_join_actions(bot: dict, member_id: str, session_id: Optional[str] = None) -> None:
+    """Join alert and Meta CAPI Subscribe, shared by auto, manual and in-Telegram approvals."""
+    member = fetch_one("SELECT * FROM telegram_members WHERE id = ?", (member_id,))
     alert_msg = (
         f"Verified Join: {member['full_name']} (@{member['username'] or 'no_username'})"
         + (f" | Campaign: {member['utm_campaign']}" if member["utm_campaign"] else "")
@@ -251,32 +255,73 @@ async def _execute_approval_job(approval_id: str, delay_sec: int) -> None:
         INSERT INTO join_alerts (id, client_id, project_id, member_id, message, utm_campaign, utm_source, is_simulated, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (
-            str(uuid.uuid4()),
-            bot["client_id"],
-            bot["project_id"],
-            member["id"],
-            alert_msg,
-            member["utm_campaign"],
-            member["utm_source"],
-            member["is_simulated"],
-            now_s,
-        ),
+        (str(uuid.uuid4()), bot["client_id"], bot["project_id"], member_id, alert_msg,
+         member["utm_campaign"], member["utm_source"], member["is_simulated"], iso_utc()),
     )
+    token = decrypt_secret(bot["encrypted_token"])
     if bot["alert_chat_id"] and not _is_demo_token(token):
         await call_telegram_api(token, "sendMessage", {"chat_id": bot["alert_chat_id"], "text": alert_msg})
 
-    # Fire Meta CAPI Subscribe event if matched session exists and Meta config enabled
-    if job["session_id"]:
-        sess = fetch_one("SELECT * FROM sessions WHERE id = ?", (job["session_id"],))
+    session_id = session_id or member["matched_session_id"]
+    if session_id:
+        sess = fetch_one("SELECT * FROM sessions WHERE id = ?", (session_id,))
         if sess:
             await send_capi_event(
                 project_id=bot["project_id"],
                 event_name="Subscribe",
                 session=sess,
-                telegram_user_id=job["telegram_user_id"],
+                telegram_user_id=member["telegram_user_id"],
                 is_test=bool(member["is_simulated"]),
             )
+
+
+def cancel_scheduled_approvals(member_id: str) -> None:
+    execute(
+        "UPDATE pending_approvals SET status = 'cancelled' WHERE member_id = ? AND status IN ('scheduled', 'paused_expired')",
+        (member_id,),
+    )
+
+
+async def _execute_approval_job(approval_id: str, delay_sec: int) -> None:
+    if delay_sec > 0:
+        await asyncio.sleep(delay_sec)
+
+    # Claim the job so it cannot run twice.
+    if not execute("UPDATE pending_approvals SET status = 'running' WHERE id = ? AND status = 'scheduled'", (approval_id,)):
+        return
+
+    def finish(state: str) -> None:
+        execute("UPDATE pending_approvals SET status = ? WHERE id = ?", (state, approval_id))
+
+    job = fetch_one("SELECT * FROM pending_approvals WHERE id = ?", (approval_id,))
+    bot = fetch_one("SELECT * FROM telegram_bots WHERE id = ?", (job["bot_id"],))
+    member = fetch_one("SELECT * FROM telegram_members WHERE id = ?", (job["member_id"],))
+    if not bot or not member or member["current_status"] != "pending" or not bot["is_active"]:
+        finish("cancelled")
+        return
+
+    sync_expired_clients()
+    client = fetch_one("SELECT status FROM clients WHERE id = ?", (bot["client_id"],))
+    if client and client["status"] != "active":
+        finish("paused_expired")
+        return
+
+    await send_welcome_dm(bot, member)
+
+    token = decrypt_secret(bot["encrypted_token"])
+    if not _is_demo_token(token) and bot["channel_id"]:
+        res = await call_telegram_api(
+            token, "approveChatJoinRequest", {"chat_id": bot["channel_id"], "user_id": job["telegram_user_id"]}
+        )
+        if not res.get("ok") and "USER_ALREADY_PARTICIPANT" not in res.get("description", ""):
+            _log_event(bot, member["id"], "approval_failed", {"error": res.get("description", "")})
+            finish("failed")
+            return
+
+    finish("completed")
+    if mark_joined(member["id"]):
+        _log_event(bot, member["id"], "joined", {"approval_delay_sec": delay_sec, "auto_approved": True})
+        await run_post_join_actions(bot, member["id"], job["session_id"])
 
 
 async def process_join_request(
@@ -290,6 +335,7 @@ async def process_join_request(
     is_simulated: bool = False,
     fallback_utm_source: str = "",
     fallback_utm_campaign: str = "",
+    user_chat_id: Optional[int] = None,
 ) -> dict:
     now_s = iso_utc()
     matched_session = None
@@ -323,7 +369,7 @@ async def process_join_request(
                 matched_session_id = COALESCE(?, matched_session_id),
                 utm_source = CASE WHEN ? != '' THEN ? ELSE utm_source END,
                 utm_campaign = CASE WHEN ? != '' THEN ? ELSE utm_campaign END,
-                requested_at = ?, updated_at = ?
+                requested_at = ?, updated_at = ?, user_chat_id = ?
             WHERE id = ?
             """,
             (
@@ -337,6 +383,7 @@ async def process_join_request(
                 utm_campaign,
                 now_s,
                 now_s,
+                user_chat_id,
                 member_id,
             ),
         )
@@ -347,9 +394,9 @@ async def process_join_request(
             INSERT INTO telegram_members (
                 id, client_id, project_id, telegram_user_id, username, full_name,
                 is_premium, current_status, matched_session_id, utm_source, utm_campaign,
-                is_simulated, requested_at, updated_at
+                is_simulated, requested_at, updated_at, user_chat_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 member_id,
@@ -365,9 +412,11 @@ async def process_join_request(
                 1 if is_simulated else 0,
                 now_s,
                 now_s,
+                user_chat_id,
             ),
         )
 
+    cancel_scheduled_approvals(member_id)
     execute(
         """
         INSERT INTO member_events (id, client_id, project_id, member_id, event_type, details_json, created_at)
@@ -413,10 +462,18 @@ async def process_join_request(
         )
         return {"action": new_status, "member_id": member_id, "delay_sec": 0}
 
+    if not bot["is_active"]:
+        return {"action": "ignored_bot_inactive", "member_id": member_id, "delay_sec": 0}
+
+    delay_sec = max(0, min(600, int(bot.get("approval_delay_sec") or 0)))
+    member = fetch_one("SELECT * FROM telegram_members WHERE id = ?", (member_id,))
+    # If approval will happen after the messaging window closes, greet the user now.
+    if not bot["auto_approve"] or delay_sec >= WELCOME_WINDOW_SECONDS:
+        await send_welcome_dm(bot, member)
+
     if not bot["auto_approve"]:
         return {"action": "pending_manual", "member_id": member_id, "delay_sec": 0}
 
-    delay_sec = max(0, min(600, int(bot.get("approval_delay_sec") or 0)))
     if is_simulated and delay_sec > 5:
         # Cap simulated UI test delay at 3s if user didn't want to wait 10 minutes, while recording configured delay
         effective_delay = 2
@@ -437,17 +494,28 @@ async def process_join_request(
         await _execute_approval_job(approval_id, 0)
         return {"action": "approved_immediately", "member_id": member_id, "delay_sec": 0}
 
-    asyncio.create_task(_execute_approval_job(approval_id, effective_delay))
+    _spawn(_execute_approval_job(approval_id, effective_delay))
     return {"action": "scheduled_approval", "member_id": member_id, "delay_sec": effective_delay, "configured_delay_sec": delay_sec}
 
 
-async def resume_pending_approvals() -> None:
-    rows = fetch_all("SELECT * FROM pending_approvals WHERE status = 'scheduled'")
+def _schedule(rows: list[dict]) -> None:
     now = utc_now()
     for row in rows:
         try:
             exec_dt = datetime.fromisoformat(row["execute_at"].replace("Z", "+00:00"))
         except Exception:
             exec_dt = now
-        remaining = max(0, int((exec_dt - now).total_seconds()))
-        asyncio.create_task(_execute_approval_job(row["id"], remaining))
+        _spawn(_execute_approval_job(row["id"], max(0, int((exec_dt - now).total_seconds()))))
+
+
+def resume_paused_approvals(client_id: str) -> None:
+    """Restart approvals that were held while a client's plan was expired."""
+    rows = fetch_all("SELECT * FROM pending_approvals WHERE client_id = ? AND status = 'paused_expired'", (client_id,))
+    for row in rows:
+        execute("UPDATE pending_approvals SET status = 'scheduled' WHERE id = ?", (row["id"],))
+    _schedule(rows)
+
+
+async def resume_pending_approvals() -> None:
+    execute("UPDATE pending_approvals SET status = 'scheduled' WHERE status = 'running'")
+    _schedule(fetch_all("SELECT * FROM pending_approvals WHERE status = 'scheduled'"))

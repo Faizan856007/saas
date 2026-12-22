@@ -1,0 +1,16 @@
+services:
+  telepulse:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8000
+    ports:
+      - "127.0.0.1:8000:8000"   # put nginx / Caddy with https in front
+    volumes:
+      - telepulse_data:/srv/data
+      - telepulse_uploads:/srv/uploads
+volumes:
+  telepulse_data:
+  telepulse_uploads:

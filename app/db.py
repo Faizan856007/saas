@@ -7,9 +7,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from app.security import DATA_DIR, encrypt_secret, hash_password
+from app import config
+from app.security import encrypt_secret, generate_credentials_password, hash_password
 
-DB_PATH = DATA_DIR / "platform.db"
+DB_PATH = config.DATA_DIR / "platform.db"
 
 
 def utc_now() -> datetime:
@@ -207,6 +208,7 @@ def init_db() -> None:
                 utm_source TEXT NOT NULL DEFAULT '',
                 utm_campaign TEXT NOT NULL DEFAULT '',
                 is_simulated INTEGER NOT NULL DEFAULT 0,
+                user_chat_id INTEGER,
                 requested_at TEXT,
                 joined_at TEXT,
                 left_at TEXT,
@@ -280,6 +282,9 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_capi_client_created ON capi_events(client_id, created_at);
             """
         )
+        member_cols = {r["name"] for r in conn.execute("PRAGMA table_info(telegram_members)")}
+        if "user_chat_id" not in member_cols:
+            conn.execute("ALTER TABLE telegram_members ADD COLUMN user_chat_id INTEGER")
 
     _seed_initial_data()
 
@@ -296,9 +301,32 @@ def sync_expired_clients() -> int:
     )
 
 
+def _seed_production() -> None:
+    """Fresh install without demo data: agency settings and one admin account."""
+    now_str = iso_utc()
+    password = config.ADMIN_PASSWORD or generate_credentials_password(16)
+    with get_conn() as conn:
+        conn.execute("INSERT OR IGNORE INTO agency_settings (id, updated_at) VALUES (1, ?)", (now_str,))
+        conn.execute(
+            """
+            INSERT INTO users (id, email, full_name, password_hash, role, client_id, theme, is_active, created_at)
+            VALUES (?, ?, 'Agency Master Admin', ?, 'admin', NULL, 'dark', 1, ?)
+            """,
+            (str(uuid.uuid4()), config.ADMIN_EMAIL, hash_password(password), now_str),
+        )
+    if not config.ADMIN_PASSWORD:
+        note = config.DATA_DIR / "initial_admin_password.txt"
+        note.write_text(f"{config.ADMIN_EMAIL}\n{password}\n", encoding="utf-8")
+        note.chmod(0o600)
+        print(f"[TelePulse] Admin account created. Login details saved to {note} - change the password, then delete the file.")
+
+
 def _seed_initial_data() -> None:
     existing_admin = fetch_one("SELECT id FROM users WHERE role = 'admin' LIMIT 1")
     if existing_admin:
+        return
+    if not config.SEED_DEMO_DATA:
+        _seed_production()
         return
 
     now = utc_now()

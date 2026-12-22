@@ -5,13 +5,12 @@ import json
 import os
 import secrets
 import time
-from pathlib import Path
 from typing import Optional
 
 from fastapi import Cookie, Depends, Header, HTTPException, Query, status
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = BASE_DIR / "data"
+from app.config import BASE_DIR, DATA_DIR
+
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 SECRET_KEY_PATH = DATA_DIR / ".secret_key"
 
@@ -24,6 +23,7 @@ def _load_or_create_secret() -> bytes:
         return SECRET_KEY_PATH.read_bytes().strip()
     key = secrets.token_hex(32).encode("utf-8")
     SECRET_KEY_PATH.write_bytes(key)
+    SECRET_KEY_PATH.chmod(0o600)
     return key
 
 
@@ -62,8 +62,14 @@ def _b64_decode(data: str) -> bytes:
     return base64.urlsafe_b64decode(data + padding)
 
 
-def create_session_token(user_id: str, role: str, client_id: Optional[str]) -> str:
+def password_version(password_hash: str) -> str:
+    """Changes whenever the password changes, which invalidates older sessions."""
+    return hashlib.sha256(password_hash.encode("utf-8")).hexdigest()[:16]
+
+
+def create_session_token(user_id: str, role: str, client_id: Optional[str], password_hash: str) -> str:
     payload = {
+        "pv": password_version(password_hash),
         "uid": user_id,
         "role": role,
         "cid": client_id,
@@ -159,7 +165,7 @@ def get_current_user(
 
     user = fetch_one(
         """
-        SELECT u.id, u.email, u.full_name, u.role, u.client_id, u.theme, u.is_active,
+        SELECT u.id, u.password_hash, u.email, u.full_name, u.role, u.client_id, u.theme, u.is_active,
                c.company_name, c.category, c.plan_tier, c.plan_expires_at, c.status AS client_status
         FROM users u
         LEFT JOIN clients c ON c.id = u.client_id
@@ -169,6 +175,8 @@ def get_current_user(
     )
     if not user or not user["is_active"]:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account disabled")
+    if payload.get("pv") != password_version(user.pop("password_hash")):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired, please sign in again")
     return user
 
 
@@ -186,9 +194,12 @@ def resolve_workspace_client_id(
     """Enforce tenant isolation for clients; allow admins to inspect/manage any client workspace."""
     requested = x_workspace_client_id or client_id
     if user["role"] == "admin":
-        if requested:
-            return requested
         from app.db import fetch_one
+
+        if requested:
+            if not fetch_one("SELECT id FROM clients WHERE id = ?", (requested,)):
+                raise HTTPException(status_code=404, detail="Client workspace not found")
+            return requested
 
         first_client = fetch_one("SELECT id FROM clients ORDER BY created_at ASC LIMIT 1")
         if not first_client:

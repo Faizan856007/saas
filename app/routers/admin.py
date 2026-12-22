@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -6,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from app.db import execute, fetch_all, fetch_one, get_conn, iso_utc, sync_expired_clients
 from app.security import generate_credentials_password, hash_password, require_admin
+from app.services.telegram_client import resume_paused_approvals
 
 router = APIRouter(prefix="/api/admin", tags=["Admin Master Panel"])
 
@@ -51,12 +53,13 @@ class AgencySettingsUpdate(BaseModel):
 
 
 def _normalize_iso(dt_str: str) -> str:
-    clean = dt_str.strip()
-    if len(clean) == 16 and "T" in clean:
-        clean = clean + ":00Z"
-    elif not clean.endswith("Z") and "+" not in clean:
-        clean = clean + "Z"
-    return clean
+    try:
+        parsed = datetime.fromisoformat(dt_str.strip().replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid plan expiry date")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return iso_utc(parsed.astimezone(timezone.utc))
 
 
 @router.get("/overview")
@@ -195,7 +198,7 @@ def create_client(body: ClientCreateRequest, _admin: dict = Depends(require_admi
 
 
 @router.patch("/clients/{client_id}")
-def update_client(client_id: str, body: ClientUpdateRequest, _admin: dict = Depends(require_admin)):
+async def update_client(client_id: str, body: ClientUpdateRequest, _admin: dict = Depends(require_admin)):
     existing = fetch_one("SELECT * FROM clients WHERE id = ?", (client_id,))
     if not existing:
         raise HTTPException(status_code=404, detail="Client not found")
@@ -236,6 +239,9 @@ def update_client(client_id: str, body: ClientUpdateRequest, _admin: dict = Depe
         execute("UPDATE users SET is_active = 0 WHERE client_id = ?", (client_id,))
     elif body.status == "active":
         execute("UPDATE users SET is_active = 1 WHERE client_id = ?", (client_id,))
+
+    if new_status == "active":
+        resume_paused_approvals(client_id)
 
     return {"client": fetch_one("SELECT * FROM clients WHERE id = ?", (client_id,))}
 

@@ -10,16 +10,42 @@ import qrcode
 import qrcode.image.svg
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.db import execute, fetch_all, fetch_one, iso_utc
-from app.security import resolve_workspace_client_id
-from app.services.telegram_client import UPLOADS_DIR, create_session_invite_link
+from app.security import get_current_user, resolve_workspace_client_id
+from app.services.telegram_client import UPLOADS_DIR, InviteLinkError, create_session_invite_link
 
 router = APIRouter(tags=["Landing Pages"])
 
 LP_UPLOADS_DIR = UPLOADS_DIR / "html"
 LP_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+MAX_HTML_BYTES = 2 * 1024 * 1024
+COLOR_KEYS = ("bg_color", "card_color", "accent_color", "text_color")
+HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+# User-written HTML runs in an isolated origin so it can never act as a signed-in dashboard user.
+CUSTOM_HTML_CSP = "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-top-navigation allow-modals"
+
+
+def _clean_config(cfg: dict) -> dict:
+    """Force config values into safe types before they are written into HTML, CSS or JS."""
+    defaults = _default_config()
+    out = dict(cfg)
+    for key, default in defaults.items():
+        value = out.get(key, default)
+        if key in COLOR_KEYS:
+            out[key] = value if isinstance(value, str) and HEX_COLOR.fullmatch(value) else default
+        elif isinstance(default, str):
+            out[key] = value if isinstance(value, str) else default
+        elif isinstance(default, list):
+            out[key] = [str(v) for v in value][:5] if isinstance(value, list) else default
+    return out
+
+
+def _check_html_size(content: str) -> None:
+    if len(content.encode("utf-8")) > MAX_HTML_BYTES:
+        raise HTTPException(status_code=413, detail="Custom HTML must be 2 MB or smaller")
 
 
 class LandingPageCreate(BaseModel):
@@ -60,6 +86,12 @@ class SessionTrackRequest(BaseModel):
     utm_term: str = ""
     device_type: str = "desktop"
     browser: str = "Chrome"
+
+
+    @field_validator("fbp", "fbc", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "device_type", "browser")
+    @classmethod
+    def _trim(cls, value: str) -> str:
+        return value[:500]
 
 
 class JoinClickRequest(BaseModel):
@@ -103,7 +135,7 @@ def _tracking_snippet(lp: dict, pixel_id: str, track_pageview: bool, preview: bo
         </script>
         """
     pixel_js = ""
-    if pixel_id:
+    if pixel_id and pixel_id.isascii() and pixel_id.isdigit():
         pv = "fbq('track', 'PageView');" if track_pageview else ""
         pixel_js = f"""
         !function(f,b,e,v,n,t,s){{if(f.fbq)return;n=f.fbq=function(){{n.callMethod?
@@ -125,8 +157,10 @@ def _tracking_snippet(lp: dict, pixel_id: str, track_pageview: bool, preview: bo
       let sessionId = null;
       const params = new URLSearchParams(window.location.search);
       function getCookie(name){{
-        const m = document.cookie.match(new RegExp('(^| )' + name + '=([^;]+)'));
-        return m ? decodeURIComponent(m[2]) : '';
+        try {{
+          const m = document.cookie.match(new RegExp('(^| )' + name + '=([^;]+)'));
+          return m ? decodeURIComponent(m[2]) : '';
+        }} catch(_) {{ return ''; }}
       }}
       const fbclid = params.get('fbclid');
       const fbc = getCookie('_fbc') || (fbclid ? ('fb.1.' + Date.now() + '.' + fbclid) : '');
@@ -167,10 +201,13 @@ def _tracking_snippet(lp: dict, pixel_id: str, track_pageview: bool, preview: bo
             body: JSON.stringify({{ landing_page_id: LP_ID, session_id: sessionId }})
           }});
           const data = await res.json();
-          if(data.invite_url) window.location.href = data.invite_url;
+          if(!res.ok || !data.invite_url) throw new Error(data.detail || 'Could not create invite link');
+          window.location.href = data.invite_url;
+          setTimeout(() => {{ triggered = false; if(ov) ov.style.display = 'none'; }}, 6000);
         }} catch(err) {{
           triggered = false;
           if(ov) ov.style.display = 'none';
+          alert('Could not open Telegram right now. Please try again in a moment.');
         }}
       }}
 
@@ -218,6 +255,7 @@ def render_landing_page_html(lp: dict, agency: dict, bot: Optional[dict], meta: 
         cfg.update(json.loads(lp.get("config_json") or "{}"))
     except Exception:
         pass
+    cfg = _clean_config(cfg)
 
     tpl = int(lp.get("template_id") or 1)
     bg = html.escape(cfg["bg_color"])
@@ -553,6 +591,9 @@ def create_landing_page(body: LandingPageCreate, client_id: str = Depends(resolv
     now_s = iso_utc()
     cfg = _default_config()
     cfg.update(body.config or {})
+    cfg = _clean_config(cfg)
+    if body.custom_html is not None:
+        _check_html_size(body.custom_html)
 
     custom_path = ""
     if body.mode == "custom_html" and body.custom_html is not None:
@@ -610,6 +651,11 @@ def update_landing_page(lp_id: str, body: LandingPageUpdate, client_id: str = De
         pass
     if body.config is not None:
         cfg.update(body.config)
+    cfg = _clean_config(cfg)
+    if body.mode not in (None, "template", "custom_html"):
+        raise HTTPException(status_code=400, detail="Mode must be template or custom_html")
+    if body.custom_html is not None:
+        _check_html_size(body.custom_html)
 
     custom_path = lp["custom_html_path"]
     if body.custom_html is not None:
@@ -652,7 +698,8 @@ async def upload_custom_html(
     if not lp:
         raise HTTPException(status_code=404, detail="Landing page not found")
 
-    content = (await file.read()).decode("utf-8", errors="replace")
+    content = (await file.read(MAX_HTML_BYTES + 1)).decode("utf-8", errors="replace")
+    _check_html_size(content)
     fname = f"{lp_id}.html"
     (LP_UPLOADS_DIR / fname).write_text(content, encoding="utf-8")
     execute(
@@ -731,17 +778,28 @@ def delete_landing_page(lp_id: str, client_id: str = Depends(resolve_workspace_c
 
 
 @router.get("/lp/{slug}", response_class=HTMLResponse)
-def serve_public_landing_page(slug: str, preview: int = Query(default=0)):
+def serve_public_landing_page(slug: str, request: Request, preview: int = Query(default=0)):
     lp = fetch_one("SELECT * FROM landing_pages WHERE slug = ?", (slug,))
-    if not lp or (not lp["is_active"] and not preview):
+    if lp and not lp["is_active"]:
+        # Only the owning client or an admin may preview a switched-off page.
+        allowed = False
+        if preview:
+            try:
+                user = get_current_user(authorization=None, tp_session=request.cookies.get("tp_session"))
+                allowed = user["role"] == "admin" or user["client_id"] == lp["client_id"]
+            except HTTPException:
+                allowed = False
+        if not allowed:
+            lp = None
+    if not lp:
         raise HTTPException(status_code=404, detail="Landing page not found or inactive")
     agency = fetch_one("SELECT * FROM agency_settings WHERE id = 1") or {}
     bot = fetch_one("SELECT * FROM telegram_bots WHERE project_id = ?", (lp["project_id"],))
     meta = fetch_one("SELECT * FROM meta_configs WHERE project_id = ?", (lp["project_id"],))
-    return HTMLResponse(
-        render_landing_page_html(lp, agency, bot, meta, preview=bool(preview)),
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
-    )
+    headers = {"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"}
+    if lp["mode"] == "custom_html":
+        headers["Content-Security-Policy"] = CUSTOM_HTML_CSP
+    return HTMLResponse(render_landing_page_html(lp, agency, bot, meta, preview=bool(preview)), headers=headers)
 
 
 @router.post("/api/track/session")
@@ -786,21 +844,23 @@ def track_session(body: SessionTrackRequest, request: Request):
 @router.post("/api/track/join-click")
 async def track_join_click(body: JoinClickRequest):
     lp = fetch_one("SELECT * FROM landing_pages WHERE id = ?", (body.landing_page_id,))
-    if not lp:
+    if not lp or not lp["is_active"]:
         raise HTTPException(status_code=404, detail="Landing page not found")
 
-    sess_id = body.session_id
+    sess_id = None
+    if body.session_id:
+        row = fetch_one("SELECT id FROM sessions WHERE id = ? AND landing_page_id = ?", (body.session_id, lp["id"]))
+        sess_id = row["id"] if row else None
     if not sess_id:
         sess_id = f"sess-{uuid.uuid4().hex[:12]}"
         execute(
-            """
-            INSERT INTO sessions (id, client_id, project_id, landing_page_id, clicked_join, click_at, created_at)
-            VALUES (?, ?, ?, ?, 1, ?, ?)
-            """,
-            (sess_id, lp["client_id"], lp["project_id"], lp["id"], iso_utc(), iso_utc()),
+            "INSERT INTO sessions (id, client_id, project_id, landing_page_id, created_at) VALUES (?, ?, ?, ?, ?)",
+            (sess_id, lp["client_id"], lp["project_id"], lp["id"], iso_utc()),
         )
-    else:
-        execute("UPDATE sessions SET clicked_join = 1, click_at = ? WHERE id = ?", (iso_utc(), sess_id))
+    execute("UPDATE sessions SET clicked_join = 1, click_at = ? WHERE id = ?", (iso_utc(), sess_id))
 
-    invite_url = await create_session_invite_link(lp["project_id"], sess_id)
+    try:
+        invite_url = await create_session_invite_link(lp["project_id"], sess_id)
+    except InviteLinkError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     return {"invite_url": invite_url, "session_id": sess_id}
