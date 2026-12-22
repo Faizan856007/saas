@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Shared Client Report — TelePulse Agency OS</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
+</head>
+<body>
+  <div class="content" style="max-width: 1100px; padding-top: 32px;">
+    <div id="report-root" class="card">
+      <p style="color: var(--text-muted);">Loading shared client report...</p>
+    </div>
+  </div>
+  <script>
+    (async function () {
+      const root = document.getElementById("report-root");
+      const token = window.location.pathname.split("/").pop();
+      try {
+        const res = await fetch(`/api/public/report/${encodeURIComponent(token)}`);
+        const data = await res.json();
+        if (!res.ok) {
+          root.innerHTML = `<h2>Report Unavailable</h2><p style="color:var(--text-muted)">${data.detail || "Invalid or expired link."}</p>`;
+          return;
+        }
+        const r = data.report;
+        const a = r.analytics;
+        const s = a.summary;
+        const ret = a.retention;
+        const maxDay = Math.max(1, ...a.seven_day_trend.map(d => d.sessions));
+
+        root.innerHTML = `
+          <div class="card-header" style="border-bottom:1px solid var(--border);padding-bottom:16px;">
+            <div>
+              <span class="badge badge-info">READ-ONLY SHARED REPORT</span>
+              <h1 style="margin:8px 0 4px;font-size:22px;">${r.label}</h1>
+              <p class="card-sub">${r.client_name} • ${r.category} • Expires: ${r.expires_at.replace("T"," ").slice(0,16)} UTC</p>
+            </div>
+            <div style="text-align:right;font-size:12px;color:var(--text-muted);">
+              ${r.agency?.agency_name || "TelePulse Agency OS"}
+            </div>
+          </div>
+
+          <div class="grid grid-4" style="margin:20px 0;">
+            <div class="kpi-card"><div class="kpi-label">Sessions</div><div class="kpi-value">${s.sessions}</div></div>
+            <div class="kpi-card"><div class="kpi-label">Join Clicks</div><div class="kpi-value">${s.clicks}</div><div class="kpi-meta">CTR: ${s.click_through_rate}%</div></div>
+            <div class="kpi-card"><div class="kpi-label">Matched Joins</div><div class="kpi-value">${s.matched_joins}</div><div class="kpi-meta">Conv: ${s.overall_conversion_rate}%</div></div>
+            <div class="kpi-card"><div class="kpi-label">Active Joined</div><div class="kpi-value">${s.active_joined}</div></div>
+          </div>
+
+          <div class="grid grid-2" style="margin-bottom:20px;">
+            <div class="card" style="box-shadow:none;">
+              <h3 class="card-title" style="margin-bottom:14px;">Conversion Funnel</h3>
+              ${a.funnel.map(f => `
+                <div class="funnel-row">
+                  <div class="funnel-head"><span>${f.stage}</span><span>${f.count} (${f.rate_from_prev}%)</span></div>
+                  <div class="bar-track"><div class="bar-fill" style="width:${f.rate_from_prev}%"></div></div>
+                </div>
+              `).join("")}
+            </div>
+            <div class="card" style="box-shadow:none;">
+              <h3 class="card-title" style="margin-bottom:14px;">Member Retention</h3>
+              <div class="grid grid-3">
+                <div class="kpi-card"><div class="kpi-label">1 Hour</div><div class="kpi-value">${ret["1h"].rate}%</div><div class="kpi-meta">${ret["1h"].retained}/${ret["1h"].eligible}</div></div>
+                <div class="kpi-card"><div class="kpi-label">24 Hours</div><div class="kpi-value">${ret["24h"].rate}%</div><div class="kpi-meta">${ret["24h"].retained}/${ret["24h"].eligible}</div></div>
+                <div class="kpi-card"><div class="kpi-label">7 Days</div><div class="kpi-value">${ret["7d"].rate}%</div><div class="kpi-meta">${ret["7d"].retained}/${ret["7d"].eligible}</div></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card" style="box-shadow:none;margin-bottom:20px;">
+            <h3 class="card-title" style="margin-bottom:12px;">7-Day Traffic &amp; Joins</h3>
+            <div style="display:flex;align-items:flex-end;gap:12px;height:140px;padding-top:12px;">
+              ${a.seven_day_trend.map(d => `
+                <div style="flex:1;text-align:center;">
+                  <div style="height:100px;display:flex;align-items:flex-end;justify-content:center;gap:4px;">
+                    <div title="Sessions: ${d.sessions}" style="width:14px;background:#6366f1;border-radius:4px 4px 0 0;height:${Math.max(4, Math.round((d.sessions/maxDay)*100))}%"></div>
+                    <div title="Joins: ${d.joins}" style="width:14px;background:#10b981;border-radius:4px 4px 0 0;height:${Math.max(4, Math.round((d.joins/maxDay)*100))}%"></div>
+                  </div>
+                  <div style="font-size:11px;color:var(--text-muted);margin-top:6px;">${d.label}</div>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+
+          <div class="card" style="box-shadow:none;">
+            <h3 class="card-title" style="margin-bottom:10px;">Top Campaigns</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Campaign</th><th>Source</th><th>Sessions</th><th>Clicks</th><th>Joins</th><th>Conv %</th></tr></thead>
+                <tbody>
+                  ${a.campaigns.map(c => `<tr><td>${c.campaign}</td><td>${c.source}</td><td>${c.sessions}</td><td>${c.clicks}</td><td>${c.joins}</td><td>${c.conversion_rate}%</td></tr>`).join("")}
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div style="text-align:center;margin-top:18px;font-size:12px;color:var(--text-muted);">
+            ${r.agency?.footer_watermark || "Powered by TelePulse Agency OS"}
+          </div>
+        `;
+      } catch (err) {
+        root.innerHTML = `<h2>Error</h2><p>${err.message}</p>`;
+      }
+    })();
+  </script>
+</body>
+</html>
