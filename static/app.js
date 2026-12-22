@@ -1,5 +1,9 @@
 import { bindCardTilt3D, initAuth3DCanvas, initTelemetryGlobe3D } from "/static/three-scene.js?v=4";
 
+window.addEventListener("unhandledrejection", (e) => {
+  toast(e.reason?.message || "Something went wrong", "error");
+});
+
 const state = {
   user: null,
   agency: null,
@@ -467,7 +471,16 @@ async function renderAdminPanel() {
 
   $("#adm-q").addEventListener("input", (e) => {
     state.adminFilter.q = e.target.value.trim();
-    renderAdminPanel();
+    // Re-render after typing pauses, then put the cursor back in the search box.
+    clearTimeout(state.adminSearchTimer);
+    state.adminSearchTimer = setTimeout(async () => {
+      if (state.activeView !== "admin") return;
+      clearViewScenes();
+      await renderAdminPanel();
+      const box = $("#adm-q");
+      box.focus();
+      box.setSelectionRange(box.value.length, box.value.length);
+    }, 300);
   });
   $("#adm-cat").addEventListener("change", (e) => {
     state.adminFilter.category = e.target.value;
@@ -495,7 +508,9 @@ async function renderAdminPanel() {
 
   $$("[data-renew-client]").forEach((b) =>
     b.addEventListener("click", async () => {
-      const nextExp = new Date(Date.now() + 30 * 86400 * 1000).toISOString().slice(0, 16);
+      const current = allClients.find((x) => x.id === b.dataset.renewClient);
+      const from = Math.max(Date.now(), Date.parse(current?.plan_expires_at || "") || 0);
+      const nextExp = new Date(from + 30 * 86400 * 1000).toISOString().slice(0, 16);
       await api(`/api/admin/clients/${b.dataset.renewClient}`, {
         method: "PATCH",
         body: JSON.stringify({ status: "active", plan_expires_at: nextExp }),
@@ -977,7 +992,8 @@ async function renderAnalyticsView() {
       const val = $(`#utm-${k}`).value.trim();
       if (val) u.searchParams.set(`utm_${k}`, val);
     });
-    $("#utm-output").value = decodeURIComponent(u.toString());
+    // Keep Meta macros like {{campaign.name}} readable without decoding anything else.
+    $("#utm-output").value = u.toString().replace(/%7B/gi, "{").replace(/%7D/gi, "}");
   }
   ["#utm-lp", "#utm-source", "#utm-medium", "#utm-campaign", "#utm-content", "#utm-term"].forEach((id) => {
     $(id)?.addEventListener("input", refreshUtm);
@@ -1249,7 +1265,9 @@ async function renderLandingPagesView() {
   $$("[data-qr-lp]").forEach((b) =>
     b.addEventListener("click", () => {
       const lpUrl = `${window.location.origin}/lp/${b.dataset.qrSlug}`;
-      const qrSrc = `/api/landing-pages/${b.dataset.qrLp}/qr`;
+      // <img> and download links cannot send the workspace header, so pass it in the URL.
+      const ws = state.user?.role === "admin" && state.activeClientId ? `?client_id=${encodeURIComponent(state.activeClientId)}` : "";
+      const qrSrc = `/api/landing-pages/${b.dataset.qrLp}/qr${ws}`;
       showModal(`
         <h3 style="margin-top:0;">QR Code for /lp/${esc(b.dataset.qrSlug)}</h3>
         <div style="text-align:center;background:#fff;padding:18px;border-radius:14px;margin:14px 0;">
@@ -1562,7 +1580,7 @@ async function renderTelegramView() {
     e.preventDefault();
     const fd = new FormData(e.target);
     try {
-      await api(`/api/telegram/${pid}`, {
+      const saved = await api(`/api/telegram/${pid}`, {
         method: "PUT",
         body: JSON.stringify({
           bot_token: fd.get("bot_token") || null,
@@ -1579,6 +1597,7 @@ async function renderTelegramView() {
         }),
       });
       toast("Bot configuration saved!", "success");
+      if (saved.webhook && !saved.webhook.ok) toast(saved.webhook.message || "Webhook setup failed", "error");
       renderTelegramView();
     } catch (err) {
       toast(err.message, "error");
@@ -1995,5 +2014,10 @@ async function renderSecurityView() {
     })
   );
 }
+
+fetch("/api/public/config")
+  .then((r) => r.json())
+  .then((c) => $("#demo-logins").classList.toggle("hidden", !c.demo_mode))
+  .catch(() => {});
 
 bootstrapSession();

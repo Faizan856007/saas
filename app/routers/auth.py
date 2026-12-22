@@ -1,9 +1,11 @@
+import time
 import uuid
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
+from app import config
 from app.db import execute, fetch_all, fetch_one, iso_utc, sync_expired_clients
 from app.security import (
     create_session_token,
@@ -14,6 +16,33 @@ from app.security import (
 )
 
 router = APIRouter(prefix="/api", tags=["Auth & Workspace"])
+
+LOGIN_MAX_FAILURES = 10
+LOGIN_WINDOW_SECONDS = 15 * 60
+_login_failures: dict[str, list[float]] = {}
+
+
+def _recent_failures(key: str) -> list[float]:
+    cutoff = time.time() - LOGIN_WINDOW_SECONDS
+    recent = [t for t in _login_failures.get(key, []) if t > cutoff]
+    _login_failures[key] = recent
+    return recent
+
+
+def _set_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key="tp_session",
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=config.COOKIE_SECURE,
+        max_age=60 * 60 * 24 * 7,
+    )
+
+
+@router.get("/public/config")
+def public_config():
+    return {"demo_mode": config.SEED_DEMO_DATA}
 
 
 class LoginRequest(BaseModel):
@@ -36,9 +65,12 @@ class ProjectCreateRequest(BaseModel):
 
 
 @router.post("/auth/login")
-def login(body: LoginRequest, response: Response):
+def login(body: LoginRequest, request: Request, response: Response):
     sync_expired_clients()
     email = body.email.strip().lower()
+    attempt_key = f"{request.client.host if request.client else '?'}|{email}"
+    if len(_recent_failures(attempt_key)) >= LOGIN_MAX_FAILURES:
+        raise HTTPException(status_code=429, detail="Too many failed attempts. Try again in 15 minutes.")
     user = fetch_one(
         """
         SELECT u.*, c.company_name, c.category, c.plan_tier, c.plan_expires_at, c.status AS client_status
@@ -49,21 +81,17 @@ def login(body: LoginRequest, response: Response):
         (email,),
     )
     if not user or not verify_password(body.password, user["password_hash"]):
+        _login_failures.setdefault(attempt_key, []).append(time.time())
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
     if not user["is_active"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User account is disabled")
     if user["role"] == "client" and user["client_status"] == "suspended":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Client workspace is suspended. Contact agency admin.")
 
+    _login_failures.pop(attempt_key, None)
     execute("UPDATE users SET last_login_at = ? WHERE id = ?", (iso_utc(), user["id"]))
-    token = create_session_token(user["id"], user["role"], user["client_id"])
-    response.set_cookie(
-        key="tp_session",
-        value=token,
-        httponly=True,
-        samesite="lax",
-        max_age=60 * 60 * 24 * 7,
-    )
+    token = create_session_token(user["id"], user["role"], user["client_id"], user["password_hash"])
+    _set_session_cookie(response, token)
     return {
         "token": token,
         "user": {
@@ -107,11 +135,13 @@ def get_me(user: dict = Depends(get_current_user)):
 
 
 @router.post("/auth/change-password")
-def change_password(body: ChangePasswordRequest, user: dict = Depends(get_current_user)):
+def change_password(body: ChangePasswordRequest, response: Response, user: dict = Depends(get_current_user)):
     row = fetch_one("SELECT password_hash FROM users WHERE id = ?", (user["id"],))
     if not row or not verify_password(body.current_password, row["password_hash"]):
         raise HTTPException(status_code=400, detail="Current password is incorrect")
-    execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(body.new_password), user["id"]))
+    new_hash = hash_password(body.new_password)
+    execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, user["id"]))
+    _set_session_cookie(response, create_session_token(user["id"], user["role"], user["client_id"], new_hash))
     return {"ok": True, "message": "Password updated"}
 
 

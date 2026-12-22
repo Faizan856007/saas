@@ -10,7 +10,15 @@ from pydantic import BaseModel
 
 from app.db import execute, fetch_all, fetch_one, iso_utc
 from app.security import decrypt_secret, resolve_workspace_client_id
-from app.services.telegram_client import _is_demo_token, call_telegram_api
+from app.services.csv_safe import safe_row
+from app.services.telegram_client import (
+    _is_demo_token,
+    call_telegram_api,
+    cancel_scheduled_approvals,
+    mark_joined,
+    run_post_join_actions,
+    send_welcome_dm,
+)
 
 router = APIRouter(prefix="/api/members", tags=["Member Management"])
 
@@ -107,7 +115,7 @@ def export_members_csv(
     w = csv.writer(buf)
     w.writerow(["Full Name", "Username", "Telegram ID", "Premium", "Status", "Project", "UTM Source", "UTM Campaign", "Joined At", "Left At"])
     for r in rows:
-        w.writerow([
+        w.writerow(safe_row([
             r["full_name"],
             r["username"],
             r["telegram_user_id"],
@@ -118,7 +126,7 @@ def export_members_csv(
             r["utm_campaign"],
             r["joined_at"] or "",
             r["left_at"] or "",
-        ])
+        ]))
     buf.seek(0)
     return StreamingResponse(
         iter([buf.getvalue()]),
@@ -168,24 +176,30 @@ async def perform_member_action(
     token = decrypt_secret(bot["encrypted_token"]) if bot else ""
     now_s = iso_utc()
 
-    if bot and not _is_demo_token(token) and bot["channel_id"]:
-        if body.action == "approve":
-            await call_telegram_api(token, "approveChatJoinRequest", {"chat_id": bot["channel_id"], "user_id": member["telegram_user_id"]})
-        elif body.action == "decline":
-            await call_telegram_api(token, "declineChatJoinRequest", {"chat_id": bot["channel_id"], "user_id": member["telegram_user_id"]})
-        elif body.action == "ban":
-            await call_telegram_api(token, "banChatMember", {"chat_id": bot["channel_id"], "user_id": member["telegram_user_id"]})
-        elif body.action == "unban":
-            await call_telegram_api(token, "unbanChatMember", {"chat_id": bot["channel_id"], "user_id": member["telegram_user_id"]})
+    if body.action in ("approve", "decline") and member["current_status"] != "pending":
+        raise HTTPException(status_code=409, detail="This member has no pending join request")
 
+    if bot and body.action == "approve":
+        await send_welcome_dm(bot, member)
+
+    if bot and not _is_demo_token(token) and bot["channel_id"]:
+        method = {
+            "approve": "approveChatJoinRequest",
+            "decline": "declineChatJoinRequest",
+            "ban": "banChatMember",
+            "unban": "unbanChatMember",
+        }[body.action]
+        res = await call_telegram_api(token, method, {"chat_id": bot["channel_id"], "user_id": member["telegram_user_id"]})
+        if not res.get("ok"):
+            raise HTTPException(status_code=502, detail=f"Telegram rejected the action: {res.get('description', 'unknown error')}")
+
+    cancel_scheduled_approvals(member_id)
     status_map = {"approve": "joined", "decline": "declined", "ban": "banned", "unban": "left"}
     new_status = status_map[body.action]
 
     if body.action == "approve":
-        execute(
-            "UPDATE telegram_members SET current_status = 'joined', joined_at = COALESCE(joined_at, ?), left_at = NULL, updated_at = ? WHERE id = ?",
-            (now_s, now_s, member_id),
-        )
+        if mark_joined(member_id) and bot:
+            await run_post_join_actions(bot, member_id)
     elif body.action == "ban":
         execute(
             "UPDATE telegram_members SET current_status = 'banned', left_at = COALESCE(left_at, ?), updated_at = ? WHERE id = ?",

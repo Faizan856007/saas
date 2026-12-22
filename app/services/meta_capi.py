@@ -6,6 +6,7 @@ from typing import Optional
 
 import httpx
 
+from app import config
 from app.db import execute, fetch_one, iso_utc
 from app.security import decrypt_secret
 
@@ -21,10 +22,17 @@ async def send_capi_event(
     telegram_user_id: Optional[int] = None,
     is_test: bool = False,
     custom_test_code: Optional[str] = None,
+    force: bool = False,
 ) -> dict:
     meta = fetch_one("SELECT * FROM meta_configs WHERE project_id = ?", (project_id,))
     if not meta or not meta["pixel_id"]:
         return {"ok": False, "skipped": True, "reason": "Meta Pixel ID not configured"}
+
+    if not force:
+        if not meta["is_active"]:
+            return {"ok": False, "skipped": True, "reason": "Meta integration is switched off"}
+        if event_name == "Subscribe" and not meta["track_subscribe"]:
+            return {"ok": False, "skipped": True, "reason": "Subscribe tracking is switched off"}
 
     capi_token = decrypt_secret(meta.get("encrypted_capi_token") or "")
     if not capi_token:
@@ -46,22 +54,27 @@ async def send_capi_event(
     if telegram_user_id:
         user_data["external_id"] = [_sha256_norm(str(telegram_user_id))]
 
-    payload = {
-        "data": [
-            {
-                "event_name": event_name,
-                "event_time": int(time.time()),
-                "event_id": event_id,
-                "action_source": "website",
-                "user_data": user_data,
-            }
-        ]
+    event = {
+        "event_name": event_name,
+        "event_time": int(time.time()),
+        "event_id": event_id,
+        "action_source": "website",
+        "user_data": user_data,
     }
+    if config.PUBLIC_BASE_URL:
+        page = None
+        if session and session.get("landing_page_id"):
+            page = fetch_one("SELECT slug FROM landing_pages WHERE id = ?", (session["landing_page_id"],))
+        event["event_source_url"] = f"{config.PUBLIC_BASE_URL}/lp/{page['slug']}" if page else config.PUBLIC_BASE_URL
+    payload = {"data": [event]}
     test_code = custom_test_code if custom_test_code is not None else (meta.get("test_event_code") or "")
     if test_code.strip():
         payload["test_event_code"] = test_code.strip()
 
     is_demo_token = capi_token.startswith("EAAG_demo_") or "_demo_" in capi_token
+    if not is_demo_token and is_test and not test_code.strip():
+        # Never let simulated traffic reach the live ad account.
+        return {"ok": False, "skipped": True, "reason": "Enter a Meta Test Event Code to send test or simulated events"}
     if is_demo_token:
         status_str = "sent"
         http_status = 200
@@ -72,7 +85,7 @@ async def send_capi_event(
             "mode": "demo_simulated",
         }
     else:
-        url = f"https://graph.facebook.com/v21.0/{meta['pixel_id']}/events"
+        url = f"https://graph.facebook.com/{config.META_GRAPH_VERSION}/{meta['pixel_id']}/events"
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.post(url, params={"access_token": capi_token}, json=payload)
@@ -85,7 +98,7 @@ async def send_capi_event(
         except Exception as exc:
             http_status = 0
             status_str = "failed"
-            resp_body = {"error": str(exc)}
+            resp_body = {"error": str(exc).replace(capi_token, "***")}
 
     execute(
         """

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Shared Client Report — TelePulse Agency OS</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <link rel="stylesheet" href="/static/styles.css?v=5" />
 </head>
 <body>
   <div class="content" style="max-width: 1100px; padding-top: 32px;">
@@ -24,7 +24,14 @@
           root.innerHTML = `<h2>Report Unavailable</h2><p style="color:var(--text-muted)">${data.detail || "Invalid or expired link."}</p>`;
           return;
         }
-        const r = data.report;
+        // Campaign and source names come from public URL parameters, so escape every string.
+        const clean = (v) => {
+          if (typeof v === "string") return v.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+          if (Array.isArray(v)) return v.map(clean);
+          if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, clean(x)]));
+          return v;
+        };
+        const r = clean(data.report);
         const a = r.analytics;
         const s = a.summary;
         const ret = a.retention;
@@ -100,7 +107,7 @@
           </div>
         `;
       } catch (err) {
-        root.innerHTML = `<h2>Error</h2><p>${err.message}</p>`;
+        root.innerHTML = `<h2>Error</h2><p>Could not load this report. Please refresh.</p>`;
       }
     })();
   </script>

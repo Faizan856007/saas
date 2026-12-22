@@ -1,4 +1,4 @@
-import json
+import hmac
 import random
 import uuid
 from typing import Optional
@@ -6,12 +6,15 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from app import config
 from app.db import execute, fetch_all, fetch_one, iso_utc
 from app.security import decrypt_secret, encrypt_secret, mask_secret, resolve_workspace_client_id
 from app.services.telegram_client import (
     call_telegram_api,
     check_bot_health,
+    mark_joined,
     process_join_request,
+    run_post_join_actions,
     sync_channel_logo,
 )
 
@@ -109,10 +112,11 @@ async def update_bot_config(
     updated = fetch_one("SELECT * FROM telegram_bots WHERE id = ?", (bot["id"],))
     health = await check_bot_health(updated)
     raw_token = decrypt_secret(updated["encrypted_token"])
+    webhook = None
     if raw_token and "_demo_" not in raw_token and not raw_token.startswith("demo:"):
-        base_url = str(request.base_url).rstrip("/")
+        base_url = config.PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
         if base_url.startswith("https://"):
-            await call_telegram_api(
+            res = await call_telegram_api(
                 raw_token,
                 "setWebhook",
                 {
@@ -121,8 +125,11 @@ async def update_bot_config(
                     "allowed_updates": ["chat_join_request", "chat_member", "message"],
                 },
             )
+            webhook = {"ok": bool(res.get("ok")), "message": res.get("description", "")}
+        else:
+            webhook = {"ok": False, "message": "Webhook not set: a public https URL is required (PUBLIC_BASE_URL)"}
     final_bot = fetch_one("SELECT * FROM telegram_bots WHERE id = ?", (bot["id"],))
-    return {"bot": _sanitize_bot(final_bot), "health": health}
+    return {"bot": _sanitize_bot(final_bot), "health": health, "webhook": webhook}
 
 
 @router.post("/api/telegram/{project_id}/health-check")
@@ -231,7 +238,9 @@ async def telegram_webhook(
     bot = fetch_one("SELECT * FROM telegram_bots WHERE id = ?", (bot_id,))
     if not bot:
         raise HTTPException(status_code=404, detail="Bot not found")
-    if bot["webhook_secret"] and x_telegram_bot_api_secret_token != bot["webhook_secret"]:
+    if bot["webhook_secret"] and not hmac.compare_digest(
+        (x_telegram_bot_api_secret_token or "").encode(), bot["webhook_secret"].encode()
+    ):
         raise HTTPException(status_code=403, detail="Invalid webhook secret")
 
     update = await request.json()
@@ -248,6 +257,7 @@ async def telegram_webhook(
             is_premium=bool(user.get("is_premium", False)),
             invite_link_url=inv.get("invite_link", ""),
             invite_link_name=inv.get("name", ""),
+            user_chat_id=req.get("user_chat_id"),
         )
         return {"ok": True, "handled": "chat_join_request", "result": res}
 
@@ -263,6 +273,20 @@ async def telegram_webhook(
                 (bot["project_id"], int(uid)),
             )
             now_s = iso_utc()
+            if status_str == "member" and mem and mem["current_status"] != "joined":
+                # Approved directly inside Telegram, or re-joined.
+                was_pending = mark_joined(mem["id"])
+                if not was_pending:
+                    execute(
+                        "UPDATE telegram_members SET current_status = 'joined', left_at = NULL, updated_at = ? WHERE id = ?",
+                        (now_s, mem["id"]),
+                    )
+                execute(
+                    "INSERT INTO member_events (id, client_id, project_id, member_id, event_type, details_json, created_at) VALUES (?, ?, ?, ?, 'joined', '{}', ?)",
+                    (str(uuid.uuid4()), bot["client_id"], bot["project_id"], mem["id"], now_s),
+                )
+                if was_pending:
+                    await run_post_join_actions(bot, mem["id"])
             if status_str in ("left", "kicked") and mem:
                 mapped = "banned" if status_str == "kicked" else "left"
                 execute(

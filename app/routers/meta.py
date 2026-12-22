@@ -61,6 +61,9 @@ def update_meta_config(project_id: str, body: MetaConfigUpdate, client_id: str =
     meta = fetch_one("SELECT * FROM meta_configs WHERE project_id = ? AND client_id = ?", (project_id, client_id))
     if not meta:
         raise HTTPException(status_code=404, detail="Meta configuration not found")
+    pixel_id = body.pixel_id.strip()
+    if pixel_id and not (pixel_id.isascii() and pixel_id.isdigit()):
+        raise HTTPException(status_code=400, detail="Meta Pixel ID must contain digits only")
 
     enc_token = meta["encrypted_capi_token"]
     if body.capi_token and body.capi_token.strip() and "..." not in body.capi_token:
@@ -74,7 +77,7 @@ def update_meta_config(project_id: str, body: MetaConfigUpdate, client_id: str =
         WHERE id = ?
         """,
         (
-            body.pixel_id.strip(),
+            pixel_id,
             enc_token,
             body.test_event_code.strip(),
             1 if body.track_pageview else 0,
@@ -111,5 +114,6 @@ async def send_test_capi_event(
         telegram_user_id=999000111,
         is_test=True,
         custom_test_code=body.test_event_code,
+        force=True,
     )
     return res
