@@ -43,6 +43,11 @@ Demo passwords are public knowledge, so never expose a demo database to the inte
 Run a **single process** (the default). Delayed approvals are scheduled in memory and
 SQLite is the database, so do not start several workers.
 
+## Forgot the admin password
+
+Set `ADMIN_EMAIL`, `ADMIN_PASSWORD` (8+ characters) and `ADMIN_RESET_PASSWORD=true`, restart,
+sign in, then remove `ADMIN_RESET_PASSWORD`.
+
 ## Connect a Telegram channel
 
 1. Create a bot with @BotFather and copy the token.
