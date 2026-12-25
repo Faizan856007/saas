@@ -144,3 +144,19 @@ def test_real_token_flow(client_user, anon, monkeypatch, ok):
         assert status == ("joined" if ok else "pending")
     finally:
         execute("UPDATE telegram_bots SET encrypted_token = ? WHERE id = 'bot-apex-alpha'", (old,))
+
+
+def test_admin_password_reset(anon, monkeypatch):
+    from app import config, db
+
+    monkeypatch.setenv("ADMIN_RESET_PASSWORD", "true")
+    monkeypatch.setattr(config, "ADMIN_EMAIL", "owner@example.com")
+    monkeypatch.setattr(config, "ADMIN_PASSWORD", "Recovered@2026")
+    before = fetch_one("SELECT id, email, password_hash FROM users WHERE role = 'admin'")
+    try:
+        db.init_db()
+        res = TestClient(app).post("/api/auth/login", json={"email": "owner@example.com", "password": "Recovered@2026"})
+        assert res.status_code == 200
+    finally:
+        execute("UPDATE users SET email = ?, password_hash = ? WHERE id = ?",
+                (before["email"], before["password_hash"], before["id"]))

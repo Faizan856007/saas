@@ -321,9 +321,29 @@ def _seed_production() -> None:
         print(f"[TelePulse] Admin account created. Login details saved to {note} - change the password, then delete the file.")
 
 
+def _reset_admin_login() -> None:
+    """Recovery for a forgotten password: ADMIN_RESET_PASSWORD=true applies ADMIN_EMAIL / ADMIN_PASSWORD."""
+    if len(config.ADMIN_PASSWORD) < 8:
+        print("[TelePulse] Admin reset skipped: ADMIN_PASSWORD must be at least 8 characters.")
+        return
+    admin = fetch_one("SELECT id FROM users WHERE role = 'admin' ORDER BY created_at LIMIT 1")
+    if not admin:
+        return
+    if fetch_one("SELECT id FROM users WHERE email = ? AND id != ?", (config.ADMIN_EMAIL, admin["id"])):
+        print("[TelePulse] Admin reset skipped: ADMIN_EMAIL already belongs to another user.")
+        return
+    execute(
+        "UPDATE users SET email = ?, password_hash = ?, is_active = 1 WHERE id = ?",
+        (config.ADMIN_EMAIL, hash_password(config.ADMIN_PASSWORD), admin["id"]),
+    )
+    print(f"[TelePulse] Admin login reset for {config.ADMIN_EMAIL}. Now remove ADMIN_RESET_PASSWORD.")
+
+
 def _seed_initial_data() -> None:
     existing_admin = fetch_one("SELECT id FROM users WHERE role = 'admin' LIMIT 1")
     if existing_admin:
+        if config.env_bool("ADMIN_RESET_PASSWORD"):
+            _reset_admin_login()
         return
     if not config.SEED_DEMO_DATA:
         _seed_production()
